@@ -1,11 +1,32 @@
+[workspace]
+members = [".", "afw-common", "afw-ebpf"]
+default-members = [".", "afw-common"]
+resolver = "2"
+
 [package]
 name = "afw"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 description = "Auto Firewall: dynamically allow ports bound by a watched process"
+
+[features]
+default = ["ebpf"]
+ebpf = ["dep:afw-common", "dep:aya", "dep:libc", "dep:aya-build"]
+
+[dependencies]
+afw-common = { path = "afw-common", optional = true }
+aya = { version = "0.16", optional = true }
+libc = { version = "0.2", optional = true }
+
+[build-dependencies]
+aya-build = { version = "0.2", optional = true }
 
 [profile.release]
 strip = true
 lto = true
 panic = "abort"
+
+[profile.release.package.afw-ebpf]
+debug = 2
+opt-level = 3

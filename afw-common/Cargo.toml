@@ -1,0 +1,8 @@
+[package]
+name = "afw-common"
+version = "0.5.0"
+edition = "2021"
+license = "MIT"
+description = "Shared no_std ABI types between afw userspace and afw-ebpf"
+
+[dependencies]

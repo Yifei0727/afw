@@ -1,8 +1,10 @@
 # afw — Auto Firewall
 
-根据进程绑定的端口，动态开关 Linux 防火墙。指定 PID 或进程名，它轮询该进程当前
-bind 的 TCP/UDP 端口，自动在 nftables（首选）或 iptables 里放行；进程解绑或退出后
-自动撤销。不需要手工写 iptables/nft 规则，也不依赖 eBPF。
+根据进程绑定的端口，动态开关 Linux 防火墙。指定 PID、进程名或 systemd 服务，自动在
+nftables（首选）或 iptables/ip6tables 里放行其绑定的 TCP/UDP 端口；进程解绑或退出后
+自动撤销。默认纯 `/proc` 轮询（不依赖 eBPF，老内核通用）；同时在同一静态单二进制内嵌了
+基于 [Aya](https://aya-rs.dev) 的 eBPF 事件驱动加速，高版本内核可加 `--ebpf` 开启毫秒级响应，
+不支持的环境自动平滑回退 `/proc` 模式。
 
 ## 原理
 
@@ -12,8 +14,11 @@ bind 的 TCP/UDP 端口，自动在 nftables（首选）或 iptables 里放行�
   - 按地址族区分 IPv4 / IPv6（`::` 在 `net.ipv6.bindv6only=0` 下按双栈放行 IPv4+IPv6）
 - TCP 只认 LISTEN；UDP 认绑定的非临时端口（读
   `/proc/sys/net/ipv4/ip_local_port_range` 过滤客户端随机源端口，不会误放行）
-- 每次轮询对期望端口集合做 diff，只有变化才原子更新本单元独立的防火墙子链（`afw_<单元名>`），
+- 每次变化才原子更新本单元独立的防火墙子链（`afw_<单元名>`），
   并挂载到现有 `input` 过滤链头部，不碰系统已有规则、多单元互不干扰
+- 可选 `--ebpf` 模式（Linux ≥ 5.8）：通过内嵌 Aya eBPF 程序挂载 `inet_sock_set_state`、
+  `sys_exit_bind`、`sched_process_{fork,exec,exit}` 及可选 `cgroup/sock_release`，
+  以 RingBuf 毫秒级唤醒并配合低频 `/proc` 保底对账；无需内核 BTF（`/sys/kernel/btf/vmlinux`）
 - 收到 SIGINT/SIGTERM、或 PID 模式下进程退出 → 自动清空本单元全部 afw 规则
 
 ## 用法
@@ -24,6 +29,8 @@ sudo ./afw -n nginx --with-fork      # 同时递归跟踪 fork 出的子孙进�
 sudo ./afw -p 12345                  # 按 PID 监视
 sudo ./afw -p 12345 --with-fork      # 按 PID 监视并跟踪其 fork 子孙进程
 sudo ./afw -s nginx                  # 监视 systemd 服务 cgroup 内全部进程（含子 cgroup）
+sudo ./afw -s nginx --ebpf           # 启用 eBPF 加速（内核/权限不支持时自动回退 /proc）
+sudo ./afw -s nginx --ebpf=require   # 强制要求 eBPF（不支持时报错退出）
 sudo ./afw -s user@1000.service      # --user 服务也支持（自动 systemctl 定位 cgroup）
 sudo ./afw -n dnsmasq -i 0.5         # 0.5 秒轮询（支持小数，最低 0.1）
 sudo ./afw -n myapp -b iptables      # 强制用 iptables/ip6tables 后端
@@ -31,45 +38,43 @@ sudo ./afw -n myapp --dry-run        # 只打印将执行的命令，不动防�
 sudo ./afw -n myapp --once           # 应用一次就退出（配合 cron/外部编排）
 ```
 
-需要 root（修改防火墙需要 CAP_NET_ADMIN）。进程名匹配 `/proc/*/comm`、
-`/proc/*/exe` 可执行文件名或 `argv[0]` 文件名，精确匹配；`-p`/`-n` 默认仅监视
-目标进程本身，加 `--with-fork` 可递归跟踪其 fork 出来的子孙进程。
+需要 root（默认 `/proc` 模式仅需 `CAP_NET_ADMIN`；`--ebpf` 额外需要 `CAP_BPF` + `CAP_PERFMON` 或 root）。
+进程名匹配 `/proc/*/comm`、`/proc/*/exe` 可执行文件名或 `argv[0]` 文件名，精确匹配；
+`-p`/`-n` 默认仅监视目标进程本身，加 `--with-fork` 可递归跟踪其 fork 出来的子孙进程。
 
 ## 构建
 
 ```sh
+# 1. 默认构建（单二进制内嵌 Aya eBPF，需 nightly + rust-src + bpf-linker）
 cargo build --release --target x86_64-unknown-linux-musl
-# 产物: target/x86_64-unknown-linux-musl/release/afw （静态链接，任意 x86_64 Linux 可跑）
+# 产物: target/x86_64-unknown-linux-musl/release/afw （全静态链接，任意 x86_64 Linux 可跑）
+
+# 2. 纯 /proc 极简构建（零第三方依赖、无需 nightly / bpf-linker）
+cargo build --release --no-default-features --target x86_64-unknown-linux-musl
 ```
 
 不打 tag 的 push/PR 会在 CI 里做双架构（x86_64 / aarch64）musl 构建校验；
 推 `v*` tag 自动构建静态二进制并附到 GitHub Release，直接下载即可用，无需本地装工具链。
 
-## 适应性（不依赖 eBPF 意味着什么）
+## 适应性（单二进制双模式：`/proc` 兜底 + 可选 `--ebpf`）
 
-afw 刻意避开 eBPF，换来的是极宽的运行环境覆盖——本质上它只需要两样东西：
-**可读的 `/proc`** 和 **nft 或 iptables 之一**。
+同一个静态 musl 二进制同时兼顾极限兼容性与高版本内核低延迟：
 
-- **内核版本：没有下限要求**。`/proc/net/{tcp,udp}` 的文本格式几十年未变，
-  3.10（CentOS 7）、2.6 老内核都能跑。eBPF 方案通常要内核 ≥4.x，CO-RE 还要
-  ≥5.2 且开启 `CONFIG_DEBUG_INFO_BTF`——afw 全都不需要
-- **不需要内核头文件 / clang+LLVM 编译链 / DKMS / 内核模块加载**。
-  内核 lockdown（Secure Boot 开启）下 eBPF 常被禁用，afw 不受任何影响
-- **发行版无关**：musl 全静态链接、零运行时依赖，Alpine、Debian/Ubuntu、
-  RHEL/Rocky、Arch、busybox/嵌入式 Linux 直接扔进去就能跑，不存在 glibc 版本地狱
-- **防火墙后端自适应**：有 nft 用 nft（单原子事务），没有则回退 iptables
+- **默认 `/proc` 模式没有内核下限**：`/proc/net/{tcp,udp}` 的文本格式几十年未变，
+  3.10（CentOS 7）、2.6 老内核都能跑；Secure Boot lockdown 禁用 eBPF 时完全不受影响
+- **高版本内核可选 `--ebpf`（Linux ≥ 5.8）**：基于纯 Rust Aya 框架编译嵌入同一二进制，
+  仅依赖稳定 tracepoint / cgroup hook，**不依赖 `/sys/kernel/btf/vmlinux`（无需 CO-RE）**；
+  若内核过老、缺少权限或无可读 tracefs，`--ebpf`（等价 `--ebpf=auto`）会自动打印原因并平滑回退 `/proc` 模式
+- **发行版无关**：musl 全静态链接、零运行时依赖（无 libbpf/libelf/glibc 依赖），
+  Alpine、Debian/Ubuntu、RHEL/Rocky、Arch、busybox/嵌入式 Linux 直接扔进去就能跑
+- **防火墙后端自适应**：有 nft 用 nft（单原子事务），没有则回退 iptables/ip6tables
   （legacy 和 nft 后端都支持）
 - **init 系统可选**：`-n`/`-p` 模式完全不依赖 systemd（sysvinit、busybox init、
   裸容器都行）；`-s`/`--install`/`--gen` 是 systemd 增强功能，没有 systemd 的
   环境可以用 `--once` + cron / rc.local 达到同样效果
 - **cgroup v1 / v2 都支持**（`--service` 模式递归读 cgroup.procs）
 - **双架构**：CI 产出 x86_64 与 aarch64 两个静态二进制
-- **权限最小化**：运行只需 root 或 `CAP_NET_ADMIN`，不需要 `SYS_ADMIN`、
-  `NET_RAW`、`BPF_*` 等 eBPF 方案通常要的额外 capability
-
-代价也明说：检测延迟 = 轮询间隔（默认 1s）而非 eBPF 的近乎零延迟，
-且 `/proc` 无法区分服务端 bind 与客户端出站 socket（见下文 udp_mode）。
-对"秒级放行"的场景这个取舍几乎无感。
+- **权限按需最小化**：默认 `/proc` 模式只需 `CAP_NET_ADMIN`；仅在启用 `--ebpf` 时才请求 `CAP_BPF` + `CAP_PERFMON`
 
 ## 配置文件
 
@@ -84,6 +89,7 @@ backend = nft          # nft | iptables | auto
 udp_mode = server      # server = 过滤临时端口范围内的 UDP 绑定（默认）
                        # all    = 放行全部 UDP 绑定
 with_fork = false      # 是否递归跟踪 fork 子孙进程（pid/name 模式生效）
+ebpf = off             # off（默认，纯 /proc）| auto（不支持自动回退）| require
 ```
 
 **为什么有些 UDP 端口"看不见"**：`/proc` 无法区分"服务端 bind"和"客户端出站

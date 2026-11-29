@@ -15,6 +15,36 @@ pub enum Target {
     Service(String),
 }
 
+/// eBPF 事件加速模式
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EbpfMode {
+    /// 关闭 eBPF，仅使用 /proc 轮询（默认，最小权限 CAP_NET_ADMIN）
+    Off,
+    /// 优先启用 eBPF（需要 Linux >= 5.8 及 CAP_BPF+CAP_PERFMON/root），不支持时自动回退 /proc 轮询
+    Auto,
+    /// 强制启用 eBPF，内核或权限不支持时直接报错退出
+    Require,
+}
+
+impl EbpfMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EbpfMode::Off => "off",
+            EbpfMode::Auto => "auto",
+            EbpfMode::Require => "require",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.to_lowercase().as_str() {
+            "off" | "false" | "0" | "no" => Ok(EbpfMode::Off),
+            "auto" | "true" | "1" | "yes" | "on" => Ok(EbpfMode::Auto),
+            "require" | "strict" | "force" => Ok(EbpfMode::Require),
+            _ => Err(format!("ebpf 只能是 off/auto/require: {}", raw)),
+        }
+    }
+}
+
 /// 一个 afw 单元（对应 /etc/afw.d 下一个 conf，也对应一个 systemd 实例 afw@<name>）
 #[derive(Clone, Debug)]
 pub struct UnitConf {
@@ -26,6 +56,8 @@ pub struct UnitConf {
     pub udp_mode: String,
     /// 是否递归跟踪目标进程的 fork 子孙进程（仅对 pid/name 模式有意义；service 模式 cgroup 已覆盖）
     pub with_fork: bool,
+    /// eBPF 加速模式: off | auto | require
+    pub ebpf_mode: EbpfMode,
 }
 
 /// 将秒数字符串（支持整数或小数，如 "1" / "0.5"）解析为毫秒，最低 100ms
@@ -114,13 +146,20 @@ fn sanitize(s: &str) -> String {
 }
 
 impl UnitConf {
-    pub fn new(target: Target, interval_ms: u64, backend: Option<String>, with_fork: bool) -> Self {
+    pub fn new(
+        target: Target,
+        interval_ms: u64,
+        backend: Option<String>,
+        with_fork: bool,
+        ebpf_mode: EbpfMode,
+    ) -> Self {
         UnitConf {
             target,
             interval_ms: interval_ms.max(100),
             backend,
             udp_mode: "server".to_string(),
             with_fork,
+            ebpf_mode,
         }
     }
 
@@ -157,13 +196,16 @@ impl UnitConf {
              #               all    = 放行进程绑定的所有 UDP 端口（含随机端口，注意规则会随客户端 socket 增减而抖动）\n\
              udp_mode = {udp_mode}\n\
              # 是否递归跟踪 fork 出来的子孙进程（pid/name 模式生效；service 模式 cgroup 已覆盖）\n\
-             with_fork = {with_fork}\n",
+             with_fork = {with_fork}\n\
+             # eBPF 事件加速（Linux >= 5.8）: off（默认，纯 /proc）| auto（不支持自动回退 /proc）| require\n\
+             ebpf = {ebpf}\n",
             name = self.name(),
             target = target_line,
             interval = self.interval_display(),
             backend = self.backend.clone().unwrap_or_else(|| "auto".to_string()),
             udp_mode = self.udp_mode,
             with_fork = self.with_fork,
+            ebpf = self.ebpf_mode.as_str(),
         )
     }
 
@@ -173,6 +215,7 @@ impl UnitConf {
         let mut backend: Option<String> = None;
         let mut udp_mode = "server".to_string();
         let mut with_fork = false;
+        let mut ebpf_mode = EbpfMode::Off;
         for (idx, raw) in s.lines().enumerate() {
             let line = match raw.find('#') {
                 Some(p) => &raw[..p],
@@ -231,6 +274,9 @@ impl UnitConf {
                         format!("{}: with_fork 只能是 true/false: {}", path, v)
                     })?;
                 }
+                "ebpf" => {
+                    ebpf_mode = EbpfMode::parse(&v).map_err(|e| format!("{}: {}", path, e))?;
+                }
                 other => return Err(format!("{}: 未知配置项 {}", path, other)),
             }
         }
@@ -243,6 +289,7 @@ impl UnitConf {
             backend,
             udp_mode,
             with_fork,
+            ebpf_mode,
         })
     }
 
@@ -272,7 +319,13 @@ mod tests {
 
     #[test]
     fn test_render_and_parse_roundtrip() {
-        let mut conf = UnitConf::new(Target::Name("myapp".to_string()), 500, Some("nft".to_string()), true);
+        let mut conf = UnitConf::new(
+            Target::Name("myapp".to_string()),
+            500,
+            Some("nft".to_string()),
+            true,
+            EbpfMode::Auto,
+        );
         conf.udp_mode = "all".to_string();
         let rendered = conf.render();
         let parsed = UnitConf::parse_str(&rendered, "test.conf").unwrap();
@@ -281,15 +334,27 @@ mod tests {
         assert_eq!(parsed.backend.as_deref(), Some("nft"));
         assert_eq!(parsed.udp_mode, "all");
         assert!(parsed.with_fork);
+        assert_eq!(parsed.ebpf_mode, EbpfMode::Auto);
     }
 
     #[test]
-    fn test_backward_compat_without_with_fork() {
+    fn test_backward_compat_without_with_fork_or_ebpf() {
         let legacy = "service = nginx\ninterval = 2\nbackend = auto\n";
         let parsed = UnitConf::parse_str(legacy, "legacy.conf").unwrap();
         assert_eq!(parsed.interval_ms, 2000);
         assert_eq!(parsed.backend, None);
         assert_eq!(parsed.udp_mode, "server");
         assert!(!parsed.with_fork);
+        assert_eq!(parsed.ebpf_mode, EbpfMode::Off);
+    }
+
+    #[test]
+    fn test_ebpf_mode_parse() {
+        assert_eq!(EbpfMode::parse("off").unwrap(), EbpfMode::Off);
+        assert_eq!(EbpfMode::parse("false").unwrap(), EbpfMode::Off);
+        assert_eq!(EbpfMode::parse("auto").unwrap(), EbpfMode::Auto);
+        assert_eq!(EbpfMode::parse("true").unwrap(), EbpfMode::Auto);
+        assert_eq!(EbpfMode::parse("require").unwrap(), EbpfMode::Require);
+        assert!(EbpfMode::parse("invalid").is_err());
     }
 }

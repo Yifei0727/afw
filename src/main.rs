@@ -12,9 +12,11 @@
 //   每次轮询计算期望端口集合，与当前已应用集合 diff，只在变化时原子更新本单元独立规则链。
 
 mod config;
+mod ebpf;
 mod install;
 
-use crate::config::{parse_interval_ms, Target, UnitConf};
+use crate::config::{parse_interval_ms, EbpfMode, Target, UnitConf};
+use crate::ebpf::{EbpfMonitor, EbpfWaitOutcome};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
@@ -119,6 +121,7 @@ struct Opts {
     backend: Option<String>,
     udp_mode: Option<String>,
     with_fork: bool,
+    ebpf_mode: Option<EbpfMode>,
     dry_run: bool,
     once: bool,
     gen: bool,
@@ -137,6 +140,7 @@ afw - 根据进程绑定的端口动态开关防火墙
   afw -n <进程名>              监视进程名 (匹配 comm / exe / argv[0]，可多实例)
   afw -n <进程名> --with-fork  监视进程名及其所有 fork 子孙进程
   afw -s <服务名>              监视 systemd 服务 cgroup 内的全部进程（天然含子进程）
+  afw -s nginx --ebpf          高版本内核启用 eBPF 事件加速（不支持自动回退 /proc）
   afw -c /etc/afw.d/nginx.conf 按配置文件运行
   afw -n myapp --once          检测并应用一次后退出
   afw -n myapp --dry-run       只打印将执行的防火墙命令，不改系统
@@ -157,6 +161,10 @@ afw - 根据进程绑定的端口动态开关防火墙
       --udp-mode <m>     server=过滤临时端口范围内的 UDP 绑定(默认，防客户端
                          socket 误放行) | all=放行全部绑定 UDP 端口
       --with-fork        配合 -p/-n 递归跟踪 fork 出来的子孙进程
+      --ebpf[=MODE]      启用 eBPF 事件驱动加速（Linux >= 5.8，基于 Aya 单二进制内嵌）:
+                         --ebpf / --ebpf=auto（默认，不支持自动回退 /proc 轮询）
+                         --ebpf=require（强制要求 eBPF，不支持则退出）
+                         --ebpf=off（关闭 eBPF，覆盖配置文件）
       --gen              生成配置文件到 /etc/afw.d/<name>.conf
       --install          生成配置并安装为 systemd 实例（含二进制与开机自启）
       --uninstall        停用并删除对应 systemd 实例与配置
@@ -164,6 +172,7 @@ afw - 根据进程绑定的端口动态开关防火墙
       --force            配置已存在时强制覆盖
       --once             应用一次后退出
       --dry-run          不实际修改防火墙/系统
+  -V, --version          显示版本号
   -h, --help             帮助
 
 配置文件格式 (/etc/afw.d/<name>.conf):
@@ -172,9 +181,11 @@ afw - 根据进程绑定的端口动态开关防火墙
   backend = nft          # nft | iptables | auto
   udp_mode = server      # server（默认，过滤临时端口）| all（全部 UDP）
   with_fork = false      # 是否递归跟踪 fork 子孙进程（pid/name 模式生效）
+  ebpf = off             # off（默认，纯 /proc）| auto（自动回退）| require
 
 说明:
-  - 需要 root (CAP_NET_ADMIN) 才能修改防火墙；--install 需要 root 写 /etc 与 /usr/local/bin。
+  - 默认 /proc 模式仅需 CAP_NET_ADMIN；--ebpf 模式额外需要 CAP_BPF + CAP_PERFMON（或 root）
+    及 Linux >= 5.8 + 可读 tracefs，不满足时 --ebpf=auto 会自动回退到 /proc 模式。
   - 开放 4 层端口；仅绑定回环地址（127.0.0.0/8、::1）的监听端口不会对外开放。
   - TCP 仅放行 LISTEN 端口；UDP 放行绑定的非临时端口（过滤 ip_local_port_range 内的
     客户端随机端口）；支持 IPv4、IPv6 及 :: 双栈监听。
@@ -196,6 +207,7 @@ fn parse_args() -> Opts {
         backend: None,
         udp_mode: None,
         with_fork: false,
+        ebpf_mode: None,
         dry_run: false,
         once: false,
         gen: false,
@@ -209,6 +221,11 @@ fn parse_args() -> Opts {
     while i < args.len() {
         let a = &args[i];
         match a.as_str() {
+            "-V" | "--version" => {
+                let feat = if cfg!(feature = "ebpf") { " (+ebpf)" } else { "" };
+                println!("afw {}{}", env!("CARGO_PKG_VERSION"), feat);
+                std::process::exit(0);
+            }
             "-h" | "--help" => {
                 print!("{}", USAGE);
                 std::process::exit(0);
@@ -255,6 +272,11 @@ fn parse_args() -> Opts {
                 o.udp_mode = Some(v);
             }
             "--with-fork" => o.with_fork = true,
+            "--ebpf" => o.ebpf_mode = Some(EbpfMode::Auto),
+            s if s.starts_with("--ebpf=") => {
+                let v = &s["--ebpf=".len()..];
+                o.ebpf_mode = Some(EbpfMode::parse(v).unwrap_or_else(|e| die(&e)));
+            }
             "--once" => o.once = true,
             "--dry-run" => o.dry_run = true,
             "--gen" => o.gen = true,
@@ -1494,13 +1516,22 @@ fn main() {
         } else {
             Target::Service(opts.service.clone().unwrap())
         };
-        UnitConf::new(target, opts.interval_ms, opts.backend.clone(), opts.with_fork)
+        UnitConf::new(
+            target,
+            opts.interval_ms,
+            opts.backend.clone(),
+            opts.with_fork,
+            opts.ebpf_mode.unwrap_or(EbpfMode::Off),
+        )
     };
     if let Some(m) = &opts.udp_mode {
         conf.udp_mode = m.clone();
     }
     if opts.with_fork {
         conf.with_fork = true;
+    }
+    if let Some(m) = opts.ebpf_mode {
+        conf.ebpf_mode = m;
     }
 
     // --gen / --install / --uninstall：只操作配置与 systemd，不进入轮询
@@ -1574,13 +1605,61 @@ fn main() {
         }
     };
 
+    // 根据 --ebpf 策略尝试初始化 eBPF 事件监控；Auto 模式下不支持则无缝回退 /proc 轮询
+    let initial_pids = match &mut watch {
+        Watch::Pid(pid) => {
+            if conf.with_fork {
+                expand_with_children(&[*pid])
+            } else {
+                vec![*pid]
+            }
+        }
+        Watch::Name(name) => {
+            let base = pids_by_name(name);
+            if conf.with_fork {
+                expand_with_children(&base)
+            } else {
+                base
+            }
+        }
+        Watch::Svc(sw) => sw.pids(),
+    };
+    let ebpf_with_fork = conf.with_fork || matches!(watch, Watch::Svc(_));
+    let ebpf_watch_exec = match &watch {
+        Watch::Name(_) => true,
+        Watch::Svc(_) => initial_pids.is_empty(),
+        Watch::Pid(_) => false,
+    };
+    let mut ebpf_mon: Option<EbpfMonitor> = match conf.ebpf_mode {
+        EbpfMode::Off => None,
+        EbpfMode::Auto => match EbpfMonitor::try_start(ebpf_with_fork, ebpf_watch_exec, &initial_pids) {
+            Ok(mon) => {
+                log(&format!("eBPF 加速已启用: {}", mon.summary()));
+                Some(mon)
+            }
+            Err(reason) => {
+                log(&format!("eBPF 不可用（{}），已自动回退到 /proc 轮询模式", reason));
+                None
+            }
+        },
+        EbpfMode::Require => match EbpfMonitor::try_start(ebpf_with_fork, ebpf_watch_exec, &initial_pids) {
+            Ok(mon) => {
+                log(&format!("eBPF 加速已启用: {}", mon.summary()));
+                Some(mon)
+            }
+            Err(reason) => die(&format!("--ebpf=require 启用失败: {}", reason)),
+        },
+    };
+
     let udp_all = conf.udp_mode == "all";
     let unit_name = conf.name();
+    let detect_mode = if ebpf_mon.is_some() { "ebpf+/proc" } else { "proc" };
 
     log(&format!(
-        "启动: 监视 {} | unit={} | backend={} | interval={}s | udp={}{}{}{}{}",
+        "启动: 监视 {} | unit={} | mode={} | backend={} | interval={}s | udp={}{}{}{}{}",
         target_desc,
         unit_name,
+        detect_mode,
         backend_name,
         conf.interval_display(),
         conf.udp_mode,
@@ -1641,6 +1720,13 @@ fn main() {
             Watch::Svc(sw) => sw.pids(),
         };
 
+        if let Some(mon) = ebpf_mon.as_mut() {
+            mon.sync_watched_pids(&cur_pids);
+            if matches!(watch, Watch::Svc(_)) {
+                mon.set_watch_exec(cur_pids.is_empty());
+            }
+        }
+
         let ports = detect_ports(&cur_pids, eph, udp_all, bindv6only);
         let changed = applied.as_ref() != Some(&ports);
         if changed {
@@ -1651,7 +1737,7 @@ fn main() {
             }
             if let Err(e) = backend.sync(&ports) {
                 log(&format!("应用规则失败: {}", e));
-                // 下次轮询会重试
+                // 下次事件或对账周期会重试
             } else {
                 applied = Some(ports);
             }
@@ -1661,13 +1747,26 @@ fn main() {
             break;
         }
 
-        // 分片 sleep，便于及时响应信号
-        let total = conf.interval_ms;
-        let mut waited = 0u64;
-        while waited < total && !STOP.load(Ordering::SeqCst) {
-            let chunk = (total - waited).min(100);
-            sleep(Duration::from_millis(chunk));
-            waited += chunk;
+        if let Some(mon) = ebpf_mon.as_mut() {
+            // eBPF 事件驱动阻塞等待：毫秒级响应内核事件，同时保持低频 /proc 保底对账
+            let resync_ms = if matches!(watch, Watch::Svc(_)) && cur_pids.is_empty() {
+                5_000
+            } else {
+                conf.interval_ms.max(15_000)
+            };
+            match mon.wait_event(resync_ms, &STOP) {
+                EbpfWaitOutcome::Stopped => break,
+                EbpfWaitOutcome::Events { .. } | EbpfWaitOutcome::Timeout => {}
+            }
+        } else {
+            // 传统 /proc 轮询模式：分片 sleep，便于及时响应信号
+            let total = conf.interval_ms;
+            let mut waited = 0u64;
+            while waited < total && !STOP.load(Ordering::SeqCst) {
+                let chunk = (total - waited).min(100);
+                sleep(Duration::from_millis(chunk));
+                waited += chunk;
+            }
         }
     }
 
