@@ -5,19 +5,23 @@ resolver = "2"
 
 [package]
 name = "afw"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 license = "MIT"
 description = "Auto Firewall: dynamically allow ports bound by a watched process"
 
 [features]
-default = ["ebpf"]
+default = ["ebpf", "self-update"]
 ebpf = ["dep:afw-common", "dep:aya", "dep:libc", "dep:aya-build"]
+self-update = ["dep:ureq", "dep:rustls", "dep:ring"]
 
 [dependencies]
 afw-common = { path = "afw-common", optional = true }
 aya = { version = "0.16", optional = true }
 libc = { version = "0.2", optional = true }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+ring = { version = "0.17", optional = true }
 
 [build-dependencies]
 aya-build = { version = "0.2", optional = true }
