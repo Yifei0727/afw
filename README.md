@@ -36,16 +36,23 @@ sudo ./afw -n dnsmasq -i 0.5         # 0.5 秒轮询（支持小数，最低 0.1
 sudo ./afw -n myapp -b iptables      # 强制用 iptables/ip6tables 后端
 sudo ./afw -n myapp --dry-run        # 只打印将执行的命令，不动防火墙
 sudo ./afw -n myapp --once           # 应用一次就退出（配合 cron/外部编排）
+sudo ./afw --self-update             # 自包含 HTTPS 在线更新（自动校验 SHA-256 与架构）
+./afw --self-update --check          # 仅检查是否有新版本，不修改文件
+sudo ./afw --self-update=v0.5.0      # 安装或切换到指定版本
 ```
 
 需要 root（默认 `/proc` 模式仅需 `CAP_NET_ADMIN`；`--ebpf` 额外需要 `CAP_BPF` + `CAP_PERFMON` 或 root）。
 进程名匹配 `/proc/*/comm`、`/proc/*/exe` 可执行文件名或 `argv[0]` 文件名，精确匹配；
 `-p`/`-n` 默认仅监视目标进程本身，加 `--with-fork` 可递归跟踪其 fork 出来的子孙进程。
+`--self-update` 内置纯 Rust HTTPS（`ureq` + `rustls` + `ring` + Mozilla WebPKI 根证书），
+无需宿主机 `curl`/`wget`/OpenSSL，支持 `HTTPS_PROXY`/`HTTP_PROXY` 及自定义镜像
+（`--update-url` 或 `AFW_UPDATE_URL`）；更新 `/usr/local/bin/afw` 后会自动重启运行中的
+`afw@*.service` 实例。
 
 ## 构建
 
 ```sh
-# 1. 默认构建（单二进制内嵌 Aya eBPF，需 nightly + rust-src + bpf-linker）
+# 1. 默认构建（单二进制内嵌 Aya eBPF + 自包含 --self-update，需 nightly + rust-src + bpf-linker）
 cargo build --release --target x86_64-unknown-linux-musl
 # 产物: target/x86_64-unknown-linux-musl/release/afw （全静态链接，任意 x86_64 Linux 可跑）
 

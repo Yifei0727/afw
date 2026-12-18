@@ -14,9 +14,11 @@
 mod config;
 mod ebpf;
 mod install;
+mod update;
 
 use crate::config::{parse_interval_ms, EbpfMode, Target, UnitConf};
 use crate::ebpf::{EbpfMonitor, EbpfWaitOutcome};
+use crate::update::UpdateOpts;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
@@ -122,6 +124,10 @@ struct Opts {
     udp_mode: Option<String>,
     with_fork: bool,
     ebpf_mode: Option<EbpfMode>,
+    self_update: bool,
+    update_version: Option<String>,
+    update_url: Option<String>,
+    check_only: bool,
     dry_run: bool,
     once: bool,
     gen: bool,
@@ -145,11 +151,14 @@ afw - 根据进程绑定的端口动态开关防火墙
   afw -n myapp --once          检测并应用一次后退出
   afw -n myapp --dry-run       只打印将执行的防火墙命令，不改系统
 
-用法（配置与 systemd 安装）:
+用法（配置、systemd 安装与自更新）:
   afw -s nginx --gen           生成 /etc/afw.d/nginx.conf
   afw -s nginx --install       生成配置 + 装 systemd 实例 afw@nginx，跟随 nginx 启停
   afw -s nginx --uninstall     停用并删除该单元
   afw --list                   列出 /etc/afw.d 下所有单元及运行状态
+  afw --self-update            从 GitHub Releases 自动校验 SHA-256 并更新当前二进制
+  afw --self-update --check    仅检查是否有新版本，不修改文件
+  afw --self-update=v0.5.0     安装/切换到指定 Release 版本
 
 选项:
   -p, --pid <pid>        目标进程 PID
@@ -165,11 +174,14 @@ afw - 根据进程绑定的端口动态开关防火墙
                          --ebpf / --ebpf=auto（默认，不支持自动回退 /proc 轮询）
                          --ebpf=require（强制要求 eBPF，不支持则退出）
                          --ebpf=off（关闭 eBPF，覆盖配置文件）
+      --self-update[=V]  内置纯 Rust HTTPS 自更新（零 curl/OpenSSL 依赖，强制校验 SHA-256）
+      --check            配合 --self-update 仅检查版本，不下载替换
+      --update-url <url> 指定自更新仓库/镜像基址（也可用环境变量 AFW_UPDATE_URL）
       --gen              生成配置文件到 /etc/afw.d/<name>.conf
       --install          生成配置并安装为 systemd 实例（含二进制与开机自启）
       --uninstall        停用并删除对应 systemd 实例与配置
       --list             列出所有已配置单元
-      --force            配置已存在时强制覆盖
+      --force            配置已存在时强制覆盖，或 --self-update 强制重装同版本
       --once             应用一次后退出
       --dry-run          不实际修改防火墙/系统
   -V, --version          显示版本号
@@ -208,6 +220,10 @@ fn parse_args() -> Opts {
         udp_mode: None,
         with_fork: false,
         ebpf_mode: None,
+        self_update: false,
+        update_version: None,
+        update_url: None,
+        check_only: false,
         dry_run: false,
         once: false,
         gen: false,
@@ -222,8 +238,18 @@ fn parse_args() -> Opts {
         let a = &args[i];
         match a.as_str() {
             "-V" | "--version" => {
-                let feat = if cfg!(feature = "ebpf") { " (+ebpf)" } else { "" };
-                println!("afw {}{}", env!("CARGO_PKG_VERSION"), feat);
+                let mut feats = Vec::new();
+                if cfg!(feature = "ebpf") {
+                    feats.push("+ebpf");
+                }
+                if cfg!(feature = "self-update") {
+                    feats.push("+self-update");
+                }
+                if feats.is_empty() {
+                    println!("afw {}", env!("CARGO_PKG_VERSION"));
+                } else {
+                    println!("afw {} ({})", env!("CARGO_PKG_VERSION"), feats.join(", "));
+                }
                 std::process::exit(0);
             }
             "-h" | "--help" => {
@@ -277,6 +303,21 @@ fn parse_args() -> Opts {
                 let v = &s["--ebpf=".len()..];
                 o.ebpf_mode = Some(EbpfMode::parse(v).unwrap_or_else(|e| die(&e)));
             }
+            "--self-update" => o.self_update = true,
+            s if s.starts_with("--self-update=") => {
+                let v = &s["--self-update=".len()..];
+                if v.is_empty() {
+                    die("--self-update= 后缺少版本号");
+                }
+                o.self_update = true;
+                o.update_version = Some(v.to_string());
+            }
+            "--update-url" => {
+                i += 1;
+                let v = args.get(i).unwrap_or_else(|| die("缺少 --update-url 参数"));
+                o.update_url = Some(v.clone());
+            }
+            "--check" => o.check_only = true,
             "--once" => o.once = true,
             "--dry-run" => o.dry_run = true,
             "--gen" => o.gen = true,
@@ -298,8 +339,8 @@ fn parse_args() -> Opts {
     if o.config.is_some() && n_targets > 0 {
         die("-c 与 -p/-n/-s 不能同时使用");
     }
-    // --list 不需要目标；其余必须有目标（-s/-n/-p 或 -c）
-    if !o.list && n_targets == 0 && o.config.is_none() {
+    // --list / --self-update 不需要目标；其余必须有目标（-s/-n/-p 或 -c）
+    if !o.list && !o.self_update && n_targets == 0 && o.config.is_none() {
         eprintln!("{}", USAGE);
         std::process::exit(2);
     }
@@ -1494,6 +1535,20 @@ fn main() {
     unsafe {
         signal(2, on_signal); // SIGINT
         signal(15, on_signal); // SIGTERM
+    }
+
+    // --self-update: 内置纯 Rust HTTPS 检查并更新自身二进制后退出
+    if opts.self_update {
+        let uopts = UpdateOpts {
+            target_version: opts.update_version.clone(),
+            check_only: opts.check_only || opts.dry_run,
+            force: opts.force,
+            base_url: opts.update_url.clone(),
+        };
+        if let Err(e) = update::run(&uopts) {
+            die(&e);
+        }
+        return;
     }
 
     // --list: 列出所有已配置单元后退出
